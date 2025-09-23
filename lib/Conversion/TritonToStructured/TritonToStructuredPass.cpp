@@ -7,6 +7,7 @@
 
 #include "mlir/Conversion/ReconcileUnrealizedCasts/ReconcileUnrealizedCasts.h"
 #include "mlir/Dialect/SCF/Transforms/Patterns.h"
+#include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -16,6 +17,7 @@
 #include "mlir/IR/ValueRange.h"
 #include "mlir/Support/LogicalResult.h"
 #include "triton-shared/Analysis/OpFoldResultUtils.h"
+#include "triton-shared/Analysis/PtrAnalysis.h"
 #include "triton-shared/AnalysisStructured/PtrAnalysis.h"
 #include "triton-shared/Conversion/TritonToStructured/TritonToStructured.h"
 #include "triton-shared/Dialect/TritonStructured/IR/TritonStructuredDialect.h"
@@ -321,27 +323,36 @@ public:
     }
 
     auto moduleOp = getOperation();
-    mlir::tts::PtrAnalysis ptrAnalysis(enableMakeGatherScatterTensorPtr);
+    mlir::tts::PtrAnalysis ptrAnalysis;
     ptrAnalysis.initializeMaybeStructuredArgs(moduleOp);
 
-    if (failed(ptrAnalysis.rewriteOp(moduleOp, useUnsafeMask))) {
-      moduleOp->emitWarning("PtrAnalysis failed");
-    }
-
-    // Now that all the PtrStates have been populated, we can wire up the states
-    // with the tts.get_structured_state ops inserted in the prepass.
-    moduleOp.walk([&ptrAnalysis](tts::GetStructuredStateOp op) {
-      if (failed(ptrAnalysis.rewriteGetStructuredStateOp(op))) {
-        op.emitWarning("Rewriting GetStructuredStateOp failed.");
+    moduleOp.walk([&ptrAnalysis](triton::LoadOp op) {
+      OpBuilder builder(op);
+      tts::PtrState state;
+      if (ptrAnalysis.visitOperand(op.getPtr(), state, op.getLoc(), builder).failed()) {
+        op.emitRemark("PtrAnalysis failed on tt.load");
+        return;
       }
+      llvm::dbgs() << "PtrAnalysis tt.load ptr state:\n";
+      state.dump();
     });
+
+    // if (failed(ptrAnalysis.rewriteOp(moduleOp, useUnsafeMask))) {
+    //   moduleOp->emitWarning("PtrAnalysis failed");
+    // }
+
+    // // Now that all the PtrStates have been populated, we can wire up the states
+    // // with the tts.get_structured_state ops inserted in the prepass.
+    // moduleOp.walk([&ptrAnalysis](tts::GetStructuredStateOp op) {
+    //   if (failed(ptrAnalysis.rewriteGetStructuredStateOp(op))) {
+    //     op.emitWarning("Rewriting GetStructuredStateOp failed.");
+    //   }
+    // });
   }
 };
 } // namespace
 
 std::unique_ptr<OperationPass<ModuleOp>>
-triton::createTritonToStructuredPass(bool enableMakeGatherScatterTensorPtr) {
-  TritonToStructuredOptions options;
-  options.enableMakeGatherScatterTensorPtr = enableMakeGatherScatterTensorPtr;
-  return std::make_unique<TritonToStructuredPass>(options);
+triton::createTritonToStructuredPass() {
+  return std::make_unique<TritonToStructuredPass>();
 }

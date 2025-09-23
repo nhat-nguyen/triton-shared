@@ -13,7 +13,7 @@ namespace triton {
 #include "triton-shared/Conversion/TritonToStructured/Passes.h.inc"
 
 std::unique_ptr<OperationPass<ModuleOp>>
-createTritonToStructuredPass(bool enableMakeGatherScatterTensorPtr = true);
+createTritonToStructuredPass();
 
 } // namespace triton
 } // namespace mlir

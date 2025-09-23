@@ -5,7 +5,6 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "triton-shared/AnalysisStructured/PtrAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -15,6 +14,7 @@
 #include "mlir/Support/LogicalResult.h"
 #include "triton-shared/Analysis/MaskAnalysis.h"
 #include "triton-shared/Analysis/OpFoldResultUtils.h"
+#include "triton-shared/AnalysisStructured/PtrAnalysis.h"
 
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Transforms/DialectConversion.h"
@@ -23,7 +23,6 @@
 #include "triton/Dialect/Triton/IR/Types.h"
 
 #include "llvm/ADT/ArrayRef.h"
-#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/Casting.h"
@@ -37,97 +36,17 @@
 
 #define DEBUG_TYPE "triton-ptr-analysis"
 
-using namespace mlir;
-
-// Try to apply unstructured mask on the ptr.
-static Value applyUnstructuredMask(Operation *op, Value ptr,
-                                   triton::MaskState &mstate, Location loc,
-                                   OpBuilder builder) {
-  SmallVector<std::pair<unsigned, Value>> masks = mstate.getUnstructuredMasks();
-  if (masks.empty()) {
-    return ptr;
-  }
-  if (masks.size() > 1) {
-    op->emitRemark("MaskAnalysis failed for more than one unstructured masks");
-    return nullptr;
-  }
-
-  auto [dim, unstructuredMask] = masks[0];
-  if (auto gatherScatterPtr =
-          ptr.getDefiningOp<tts::MakeGatherScatterTensorPtrOp>()) {
-    if (dim != gatherScatterPtr.getGatherScatterDim()) {
-      op->emitRemark("MaskAnalysis failed for unstructured mask dim not equal "
-                     "gather scatter dim");
-      return nullptr;
-    }
-
-    ptr =
-        builder
-            .create<tts::MakeGatherScatterTensorPtrOp>(
-                loc, gatherScatterPtr.getBase(),
-                gatherScatterPtr.getGatherScatterOffset(), unstructuredMask,
-                gatherScatterPtr.getGatherScatterDim(),
-                gatherScatterPtr.getSizes(), gatherScatterPtr.getMixedStrides(),
-                gatherScatterPtr.getMixedOffsets())
-            .getResult();
-  } else if (auto structuredPtr = ptr.getDefiningOp<tts::MakeTensorPtrOp>()) {
-    auto ofrToI32Value = [&](OpFoldResult ofr) {
-      Value v = dyn_cast<Value>(ofr);
-      if (!v) {
-        v = builder
-                .create<arith::ConstantOp>(
-                    loc, cast<TypedAttr>(cast<Attribute>(ofr)))
-                .getResult();
-      }
-      if (isa<IndexType>(v.getType())) {
-        v = builder.create<arith::IndexCastOp>(loc, builder.getI32Type(), v)
-                .getResult();
-      } else if (v.getType().isInteger(64)) {
-        v = builder.create<arith::TruncIOp>(loc, builder.getI32Type(), v)
-                .getResult();
-      }
-
-      return v;
-    };
-    OpFoldResult offsetFold = structuredPtr.getMixedOffsets()[dim];
-    Value offset = ofrToI32Value(offsetFold);
-    auto offsetRowType = RankedTensorType::get({structuredPtr.getSizes()[dim]},
-                                               offset.getType());
-    OpFoldResult strideFold = structuredPtr.getMixedStrides()[dim];
-    Value stride = ofrToI32Value(strideFold);
-    // Divide stride since offset of tts::MakeTensorPtrOp already include the
-    // stride, but gatherScatterOffset of tts::MakeGatherScatterTensorPtrOp
-    // should not include stride.
-    offset = builder.create<arith::DivUIOp>(loc, offset, stride);
-
-    Value gatherScatterOffset =
-        builder.create<tensor::SplatOp>(loc, offsetRowType, offset).getResult();
-    Value range = builder
-                      .create<triton::MakeRangeOp>(
-                          loc, offsetRowType, 0, structuredPtr.getSizes()[dim])
-                      .getResult();
-    gatherScatterOffset =
-        builder.create<arith::AddIOp>(loc, gatherScatterOffset, range);
-    ptr = builder
-              .create<tts::MakeGatherScatterTensorPtrOp>(
-                  loc, structuredPtr.getBase(), gatherScatterOffset,
-                  unstructuredMask, dim, structuredPtr.getSizes(),
-                  structuredPtr.getMixedStrides(),
-                  structuredPtr.getMixedOffsets())
-              .getResult();
-  } else {
-    return nullptr;
-  }
-  // Clear the mask size for gather/scatter dim.
-  mstate.dims[dim] = OpFoldResult(builder.getI32IntegerAttr(0));
-  return ptr;
-}
-
 namespace mlir {
 
 namespace tts {
 
 int32_t PtrState::getRank() const {
+  // llvm::dbgs() << "offsets size: " << offsets.size() << "\n";
+  // llvm::dbgs() << "sizes size: " << sizes.size() << "\n";
+  // llvm::dbgs() << "strides size: " << strides.size() << "\n";
+  // llvm::dbgs() << "shape size: " << shape.size() << "\n";
+  // llvm::dbgs() << "order size: " << order.size() << "\n";
+  // llvm::dbgs() << "-------" << "\n";
   assert(offsets.size() == sizes.size() && offsets.size() == strides.size() &&
          shape.size() == offsets.size());
   return offsets.size();
@@ -161,121 +80,15 @@ bool PtrState::dimHasModulo(uint32_t dim) const {
   return intAttr.value() != 0;
 }
 
-bool isNotStructured(OpFoldResult offset) {
-  auto value = dyn_cast<Value>(offset);
-  return value && isa<ShapedType>(value.getType());
-}
-
-bool PtrState::dimIsStructured(uint32_t dim) const {
-  assert(dim < getRank());
-
-  return !isNotStructured(offsets[dim]);
-}
-
-int32_t PtrState::getNonStructuredDim() const {
-  SmallVector<int32_t> dims;
-  for (int32_t i = 0; i < getRank(); i++) {
-    if (dimIsStructured(i))
-      continue;
-    dims.emplace_back(i);
-  }
-  assert(dims.size() == 1 && "must have single non-continuous dimension");
-  return dims.front();
-}
-
-bool PtrState::noStructuredDimExists() const {
-  return getRank() > 0 && llvm::all_of(offsets, [](OpFoldResult offset) {
-           return isNotStructured(offset);
-         });
-}
-
-bool PtrState::isStructured() const {
-  return llvm::all_of(
-      offsets, [](OpFoldResult offset) { return !isNotStructured(offset); });
-}
-
 bool PtrState::isBlockPtr() const { return !order.empty(); }
 
-bool isNotSingleDim(Value v) {
-  auto shapedTy = dyn_cast<ShapedType>(v.getType());
-  if (!shapedTy)
-    return false;
-  auto valShape = shapedTy.getShape();
-
-  // Make sure there are more than 1 dimensions with size > 1.
-  return llvm::find_singleton<int64_t>(
-             valShape,
-             [](int64_t size, bool) {
-               return size > 1 ? (int64_t *)size : nullptr;
-             },
-             false) == nullptr;
-}
-
-LogicalResult PtrState::rebuildAsUnsupportedOp(Value operand) {
-  if (isNotSingleDim(operand))
-    return failure();
-
-  if (!isEmpty())
-    return failure();
-
-  // Scalar has been take care early.
-  // Assume here must be shape type.
-  auto opType = cast<ShapedType>(operand.getType());
-  // Skip support for pointer types which could be source of PtrState.
-  // This check avoids creating a PtrState with non-structured source.
-  if (isa<triton::PointerType>(opType.getElementType()))
-    return failure();
-
-  auto opShape = opType.getShape();
-
-  // Setup state for unsupported operation.
-  auto indexTy = IndexType::get(operand.getContext());
-  auto index0 = IntegerAttr::get(indexTy, APInt(64, 0));
-  auto index1 = IntegerAttr::get(indexTy, APInt(64, 1));
-  for (auto size : opShape) {
-    if (size == 1) {
-      offsets.push_back(index0);
-      strides.push_back(index0);
-    } else {
-      offsets.push_back(operand);
-      strides.push_back(index1);
-    }
-    sizes.push_back(IntegerAttr::get(indexTy, APInt(64, size)));
-    shape.push_back(index0);
-  }
-  return success();
-}
-
-LogicalResult PtrState::rebuildAsGatherScatter(Value op, int nonContinuousDim) {
-  if (isNotSingleDim(op))
-    return failure();
-  if (nonContinuousDim >= getRank())
-    return failure();
-
-  // Scalar has been take care early.
-  // Assume here must be shape type.
-  auto opShape = cast<ShapedType>(op.getType()).getShape();
-  // Make sure the op only contribute to nonContinuousDim by check
-  // nonContinuousDim is the dimension with size > 1.
-  if (opShape[nonContinuousDim] <= 1)
-    return failure();
-
-  // Setup state for nonContinuousDim.
-  auto indexTy = IndexType::get(op.getContext());
-  auto index0 = IntegerAttr::get(indexTy, APInt(64, 0));
-  auto index1 = IntegerAttr::get(indexTy, APInt(64, 1));
-
-  offsets[nonContinuousDim] = op;
-  strides[nonContinuousDim] = index1;
-  shape[nonContinuousDim] = index0;
-  return success();
-}
-
 LogicalResult PtrState::addState(const PtrState &lhsState,
-                                 const PtrState &rhsState,
-                                 bool isAnalysisingUnstructured, Operation *op,
+                                 const PtrState &rhsState, Operation *op,
                                  OpBuilder &builder) {
-  assert(isEmpty() && lhsState.getRank() == rhsState.getRank());
+  assert(isEmpty());
+  llvm::dbgs() << lhsState.getRank() << " " << rhsState.getRank() << "\n";
+  assert(lhsState.getRank() == rhsState.getRank());
+
   auto loc = op->getLoc();
 
   if (lhsState.source && rhsState.source) {
@@ -295,131 +108,22 @@ LogicalResult PtrState::addState(const PtrState &lhsState,
     scalar = lhsState.scalar ? lhsState.scalar : rhsState.scalar;
   }
 
-  if (!lhsState.isStructured() && !rhsState.isStructured()) {
-    if (lhsState.getNonStructuredDim() != rhsState.getNonStructuredDim()) {
-      op->emitRemark("PtrAnalysis: do not support adding two pointer states "
-                     "that have different non-continuous dimension");
-      return failure();
-    }
-  }
-
   for (uint64_t i = 0; i < lhsState.getRank(); i++) {
     if (lhsState.dimIsStructured(i) && rhsState.dimIsStructured(i)) {
       auto newOffset =
           addOFRs(lhsState.offsets[i], rhsState.offsets[i], loc, builder);
       offsets.push_back(newOffset);
+
       auto newStride =
           addOFRs(lhsState.strides[i], rhsState.strides[i], loc, builder);
       strides.push_back(newStride);
+
+      sizes.push_back(lhsState.sizes[i]);
     } else {
-      if (isAnalysisingUnstructured) {
-        assert(!lhsState.hasModulo() && !rhsState.hasModulo() &&
-               "should not have dimension with modulo when analysing "
-               "unstructured");
-        if (hasConstZero(lhsState.strides[i]) &&
-            hasConstZero(lhsState.offsets[i])) {
-          // If lhs is not for dim i, we can just use rhs's stride and offset.
-          offsets.push_back(rhsState.offsets[i]);
-          strides.push_back(rhsState.strides[i]);
-        } else if (hasConstZero(rhsState.strides[i]) &&
-                   hasConstZero(rhsState.offsets[i])) {
-          // If rhs is not for dim i, we can just use lhs's stride and offset.
-          offsets.push_back(lhsState.offsets[i]);
-          strides.push_back(lhsState.strides[i]);
-        } else {
-          OpFoldResult lhsOffset = lhsState.offsets[i];
-          OpFoldResult rhsOffset = rhsState.offsets[i];
-          OpFoldResult lhsStride = lhsState.strides[i];
-          OpFoldResult rhsStride = rhsState.strides[i];
-          // If stride is 0 which will happen after
-          // visitOperandExpandDims/visitOperandSplat, we set the stride to 1 to
-          // mul it with offset.
-          if (hasConstZero(lhsStride)) {
-            assert(lhsState.dimIsStructured(i) &&
-                   !rhsState.dimIsStructured(i) &&
-                   "If lhs stride is zero, it must be structured and rhs "
-                   "stride is unstructured");
-            lhsStride = builder.getIndexAttr(1);
-          }
-          if (hasConstZero(rhsStride)) {
-            assert(rhsState.dimIsStructured(i) &&
-                   !lhsState.dimIsStructured(i) &&
-                   "If rhs stride is zero, it must be structured and lhs "
-                   "stride is unstructured");
-            rhsStride = builder.getIndexAttr(1);
-          }
-
-          // If both offset and stride not equal, we merge 2 PtrStates by change
-          // offset * stride into (offset * stride) * 1 where new offset is
-          // offset * stride and new stride is set to 1.
-          // Then we'll have strides equal as 1, and merge them as PtrState with
-          // same strides.
-          if (lhsOffset != rhsOffset && lhsStride != rhsStride) {
-            // Expand offset since unstructured offset has tensor type.
-            OpFoldResult stride =
-                expandOFRIndex(lhsStride, lhsOffset, loc, builder);
-            // new offset = offset * stride
-            lhsOffset = mulOFRs(lhsOffset, stride, loc, builder);
-            // Expand offset since unstructured offset has tensor type.
-            stride = expandOFRIndex(rhsStride, rhsOffset, loc, builder);
-            // new offset = offset * stride
-            rhsOffset = mulOFRs(rhsOffset, stride, loc, builder);
-            // Set both strides to 1.
-            lhsStride = builder.getIndexAttr(1);
-            rhsStride = builder.getIndexAttr(1);
-          }
-
-          if (lhsStride == rhsStride) {
-            // For case like lhs_offset * stride + rhs_offset * stride, it is
-            // same as (lhs_offset + rhs_offset) * stride. We can just add the
-            // offsets and reuse the stride like this:
-            //   offsets[i] = lhsOffset + rhsOffset
-            //   strides[i] = lhsStride
-            // Expand structured offset since unstructured offset has tensor
-            // type.
-            if (!lhsState.dimIsStructured(i)) {
-              rhsOffset = expandOFRIndex(rhsOffset, lhsOffset, loc, builder);
-            } else {
-              lhsOffset = expandOFRIndex(lhsOffset, rhsOffset, loc, builder);
-            }
-            // Add offsets.
-            offsets.push_back(addOFRs(lhsOffset, rhsOffset, loc, builder));
-            // Reuse stride.
-            strides.push_back(lhsStride);
-          } else {
-            // Assert that offsets are equal if strides are not equal.
-            // This is because we are already forcing the strides to be
-            // equal to 1 earlier for case both offsets and strides not equal.
-            assert(lhsOffset == rhsOffset &&
-                   "If strides are not equal, offsets must be equal");
-            // For case like offset * lhs_stride + offset * rhs_stride, it is
-            // same as offset * (lhs_stride + rhs_stride). We can just add the
-            // strides and reuse the offset like this:
-            //   offsets[i] = lhsOffset
-            //   strides[i] = lhsStride + rhsStride
-
-            // Reuse offsets.
-            offsets.push_back(lhsOffset);
-            // Add strides.
-            strides.push_back(addOFRs(lhsStride, rhsStride, loc, builder));
-          }
-        }
-      } else {
-        // Set stride to 1 when not continuous.
-        strides.push_back(builder.getIndexAttr(1));
-        // New offset is offset * stride.
-        auto newLhsOffset = lhsState.offsets[i];
-        auto newRhsOffset = rhsState.offsets[i];
-        // Just propagate the unstructured offset to the result to track the
-        // unstructured dimension. The real address calculation will be done
-        // later in the PtrAnalysis::visitOperandAddptr.
-        auto newOffset =
-            lhsState.dimIsStructured(i) ? newRhsOffset : newLhsOffset;
-        offsets.push_back(newOffset);
-      }
+      offsets.push_back(Value{});
+      strides.push_back(Value{});
+      sizes.push_back(lhsState.sizes[i]);
     }
-
-    sizes.push_back(lhsState.sizes[i]);
   }
 
   // AddPtr where both lhs and rhs containing modulo operators not supported
@@ -464,12 +168,9 @@ LogicalResult PtrState::addState(const PtrState &lhsState,
     std::swap(lhs, rhs);
   }
 
-  auto indexTy = IndexType::get(op->getContext());
-  auto index0 = IntegerAttr::get(indexTy, APInt(64, 0));
   for (uint64_t i = 0; i < lhs->getRank(); i++) {
-    if (!lhs->dimIsStructured(i) || !rhs->dimIsStructured(i)) {
-      // Shape is always 0 for non-structured dimension.
-      shape.push_back(index0);
+    if (!lhsState.dimIsStructured(i) || !rhsState.dimIsStructured(i)) {
+      shape.push_back(builder.getIndexAttr(0));
       continue;
     }
 
@@ -507,34 +208,21 @@ void PtrState::dump() const {
     llvm::dbgs() << "scalar: " << scalar << "\n";
   }
 
-  llvm::dbgs() << "offsets:\n";
+  llvm::dbgs() << "offsets: ";
   llvm::interleave(offsets, llvm::dbgs(), "\n");
-  llvm::dbgs() << "\nstrides:\n";
+  llvm::dbgs() << "\nstrides: ";
   llvm::interleave(strides, llvm::dbgs(), "\n");
-  llvm::dbgs() << "\nsizes:\n";
+  llvm::dbgs() << "\nsizes: ";
   llvm::interleave(sizes, llvm::dbgs(), "\n");
-  llvm::dbgs() << "\nshape:\n";
+  llvm::dbgs() << "\nshape: ";
   llvm::interleave(shape, llvm::dbgs(), "\n");
-  llvm::dbgs() << "\norder:\n";
+  llvm::dbgs() << "\norder: ";
   llvm::interleave(order, llvm::dbgs(), "\n");
-  if (isStructured()) {
-    llvm::dbgs() << "structured\n";
-  } else {
-    for (int i = 0; i < getRank(); i++) {
-      llvm::dbgs() << "dim " << i;
-      if (dimIsStructured(i))
-        llvm::dbgs() << " structured\n";
-      else
-        llvm::dbgs() << " not strucuted\n";
-    }
-  }
-
   llvm::dbgs() << "\n";
 }
 
 LogicalResult PtrState::mulState(const PtrState &lhsState,
-                                 const PtrState &rhsState,
-                                 bool isAnalysisingUnstructured, Operation *op,
+                                 const PtrState &rhsState, Operation *op,
                                  OpBuilder &builder) {
   assert(isEmpty() && lhsState.getRank() == rhsState.getRank());
 
@@ -567,46 +255,23 @@ LogicalResult PtrState::mulState(const PtrState &lhsState,
         builder.create<arith::MulIOp>(loc, lhsState.scalar, rhsState.scalar);
   }
 
-  auto indexTy = IndexType::get(op->getContext());
-  auto index0 = IntegerAttr::get(indexTy, APInt(64, 0));
   for (uint64_t i = 0; i < lhs->sizes.size(); i++) {
-    if (lhs->dimIsStructured(i)) {
+    if (lhs->dimIsStructured(i) && rhs->dimIsStructured(i)) {
       OpFoldResult newOffset =
           mulOFRs(lhs->offsets[i], rhs->scalar, loc, builder);
-      offsets.push_back(newOffset);
       OpFoldResult newStride =
           mulOFRs(lhs->strides[i], rhs->scalar, loc, builder);
-      strides.push_back(newStride);
       OpFoldResult newShape = mulOFRs(lhs->shape[i], rhs->scalar, loc, builder);
+      offsets.push_back(newOffset);
+      strides.push_back(newStride);
       shape.push_back(newShape);
+      sizes.push_back(lhs->sizes[i]);
     } else {
-      assert(!lhs->dimHasModulo(i) &&
-             "should not have non-structured dimension with modulo");
-      if (isAnalysisingUnstructured) {
-        assert(!lhs->hasModulo() &&
-               "should not have non-structured dimension with modulo");
-        // Keep offsets as is for unstructured dimension.
-        // The address calculation will be done later in structured to
-        // memref pass.
-        offsets.push_back(lhs->offsets[i]);
-        // Mul the scalar to stride.
-        OpFoldResult newStride =
-            mulOFRs(lhs->strides[i], rhs->scalar, loc, builder);
-        strides.push_back(newStride);
-      } else {
-        // Just propagate the unstructured offset to the result to track the
-        // unstructured dimension. The real address calculation will be done
-        // later in the PtrAnalysis::visitOperandAddptr.
-        OpFoldResult newOffset = lhs->offsets[i];
-        offsets.push_back(newOffset);
-        // Mul the scalar to stride.
-        OpFoldResult newStride = lhs->strides[i];
-        strides.push_back(newStride);
-      }
-      // Shape is always 0 for non-structured dimension.
-      shape.push_back(index0);
+      offsets.push_back(Value{});
+      strides.push_back(Value{});
+      shape.push_back(builder.getIndexAttr(0));
+      sizes.push_back(lhs->sizes[i]);
     }
-    sizes.push_back(lhs->sizes[i]);
   }
 
   if (rhs->hasModulo()) {
@@ -615,33 +280,6 @@ LogicalResult PtrState::mulState(const PtrState &lhsState,
         "modulos");
     return failure();
   }
-
-  return success();
-}
-
-LogicalResult PtrState::mergeUnstructuredState(const PtrState &other,
-                                               Operation *op) {
-  if (isStructured() || other.isStructured()) {
-    op->emitRemark("Expect merging pointer states both of which are "
-                   "unstructured, but got structured state");
-    return failure();
-  }
-  if (other.getNonStructuredDim() != getNonStructuredDim()) {
-    op->emitRemark("PtrAnalysis: do not support merging pointer states with "
-                   "different non-structured dimensions");
-    return failure();
-  }
-  if (getRank() != other.getRank()) {
-    op->emitRemark("PtrAnalysis: do not support merging pointer states with "
-                   "different ranks");
-    return failure();
-  }
-  int gatherDim = other.getNonStructuredDim();
-
-  // Merge gatherDim data from other.
-  offsets[gatherDim] = other.offsets[gatherDim];
-  strides[gatherDim] = other.strides[gatherDim];
-  shape[gatherDim] = other.shape[gatherDim];
 
   return success();
 }
@@ -665,63 +303,21 @@ tts::MakeTensorPtrOp PtrState::createTTSMakeTensorPtrOp(OpBuilder &builder,
   return op;
 }
 
-tts::MakeGatherScatterTensorPtrOp
-PtrState::createTTSMakeGatherScatterTensorPtrOp(OpBuilder &builder,
-                                                Location loc) {
-  SmallVector<int64_t> staticSizes;
-  for (size_t i = 0; i < getRank(); i++) {
-    auto s = getIntAttr(sizes[i]);
-    assert(s.has_value());
-    staticSizes.push_back(s.value());
-  }
-
-  int nonContinuousDim = getNonStructuredDim();
-
-  Value nonContinuousOffset = cast<Value>(offsets[nonContinuousDim]);
-
-  // Collapse nonContinuousOffset to 1D.
-  auto offsetTy = cast<ShapedType>(nonContinuousOffset.getType());
-  if (offsetTy.getRank() > 1) {
-    SmallVector<ReassociationExprs, 4> reassociationMap(1);
-    for (int i = 0; i < offsetTy.getRank(); ++i)
-      reassociationMap[0].push_back(builder.getAffineDimExpr(i));
-
-    int offsetSize = 1;
-    for (int size : offsetTy.getShape())
-      offsetSize *= size;
-
-    auto collapseTy =
-        RankedTensorType::get({offsetSize}, offsetTy.getElementType());
-    nonContinuousOffset =
-        builder
-            .create<tensor::CollapseShapeOp>(
-                loc, collapseTy, nonContinuousOffset, reassociationMap)
-            .getResult();
-    offsets[nonContinuousDim] = nonContinuousOffset;
-  }
-  // Generate tts::make_gather_scatter_tensor_ptr.
-  auto op = builder.create<mlir::tts::MakeGatherScatterTensorPtrOp>(
-      loc, source, nonContinuousOffset, nonContinuousDim, staticSizes, strides,
-      offsets);
-  LLVM_DEBUG({
-    llvm::dbgs() << "creating tts::make_gather_scatter_tensor_ptr:\n";
-    op->dump();
-  });
-
-  return op;
-}
-
 LogicalResult PtrAnalysis::visitOperandAdd(arith::AddIOp addOp, PtrState &state,
                                            const Location loc,
                                            OpBuilder &builder) {
   PtrState lhsState;
   if (visitOperand(addOp.getLhs(), lhsState, loc, builder).failed()) {
-    return failure();
+    if (!allowPartiallyStructuredPtrs) {
+      return failure();
+    }
   }
 
   PtrState rhsState;
   if (visitOperand(addOp.getRhs(), rhsState, loc, builder).failed()) {
-    return failure();
+    if (!allowPartiallyStructuredPtrs) {
+      return failure();
+    }
   }
 
   // Checking for higher dimension is done in addState below
@@ -732,31 +328,7 @@ LogicalResult PtrAnalysis::visitOperandAdd(arith::AddIOp addOp, PtrState &state,
     return failure();
   }
 
-  // When one state hasModulo while other state is not structured.
-  // Need to clear the modulo and use the operand as offset directly.
-  if (!lhsState.isStructured() && rhsState.hasModulo()) {
-    // TODO: support modulo in this case.
-    if (!enableMakeGatherScatterTensorPtr ||
-        rhsState
-            .rebuildAsGatherScatter(addOp.getRhs(),
-                                    lhsState.getNonStructuredDim())
-            .failed())
-      return failure();
-  } else if (lhsState.hasModulo() && !rhsState.isStructured()) {
-    if (!enableMakeGatherScatterTensorPtr ||
-        lhsState
-            .rebuildAsGatherScatter(addOp.getLhs(),
-                                    rhsState.getNonStructuredDim())
-            .failed())
-      return failure();
-  }
-  if (isAnalysisingUnstructured) {
-    assert(enableMakeGatherScatterTensorPtr &&
-           "isAnalysisingUnstructured should not be true when "
-           "enableMakeGatherScatterTensorPtr is false");
-  }
-  return state.addState(lhsState, rhsState, isAnalysisingUnstructured, addOp,
-                        builder);
+  return state.addState(lhsState, rhsState, addOp, builder);
 }
 
 LogicalResult PtrAnalysis::visitOperandMul(arith::MulIOp mulOp, PtrState &state,
@@ -764,53 +336,28 @@ LogicalResult PtrAnalysis::visitOperandMul(arith::MulIOp mulOp, PtrState &state,
                                            OpBuilder &builder) {
   PtrState lhsState;
   if (visitOperand(mulOp.getLhs(), lhsState, loc, builder).failed()) {
-    return failure();
+      if (!allowPartiallyStructuredPtrs) {
+        return failure();
+    }
   }
 
   PtrState rhsState;
   if (visitOperand(mulOp.getRhs(), rhsState, loc, builder).failed()) {
-    return failure();
+    if (!allowPartiallyStructuredPtrs) {
+      return failure();
+    }
   }
 
-  // When one state hasModulo while other state is not structured.
-  // Need to clear the modulo and use the operand as offset directly.
-  if (!lhsState.isStructured() && rhsState.hasModulo()) {
-    // TODO: support modulo in this case.
-    if (!enableMakeGatherScatterTensorPtr ||
-        rhsState
-            .rebuildAsGatherScatter(mulOp.getRhs(),
-                                    lhsState.getNonStructuredDim())
-            .failed())
-      return failure();
-  } else if (lhsState.hasModulo() && !rhsState.isStructured()) {
-    if (!enableMakeGatherScatterTensorPtr ||
-        lhsState
-            .rebuildAsGatherScatter(mulOp.getLhs(),
-                                    rhsState.getNonStructuredDim())
-            .failed())
-      return failure();
-  }
+  lhsState.dump();
+  rhsState.dump();
 
-  if (isAnalysisingUnstructured) {
-    assert(enableMakeGatherScatterTensorPtr &&
-           "isAnalysisingUnstructured should not be true when "
-           "enableMakeGatherScatterTensorPtr is false");
-  }
-  return state.mulState(lhsState, rhsState, isAnalysisingUnstructured, mulOp,
-                        builder);
+  return state.mulState(lhsState, rhsState, mulOp, builder);
 }
 
 LogicalResult PtrAnalysis::visitOperandRem(arith::RemSIOp remOp,
                                            PtrState &state, const Location loc,
                                            OpBuilder &builder) {
   assert(state.isEmpty());
-  if (isAnalysisingUnstructured) {
-    assert(enableMakeGatherScatterTensorPtr &&
-           "PtrAnalysis: isAnalysisingUnstructured should only be true "
-           "when enableMakeGatherScatterTensorPtr is true");
-    // If we are analyzing unstructured state, just build state from current op.
-    return state.rebuildAsUnsupportedOp(remOp.getResult());
-  }
 
   PtrState rhsState;
   if (visitOperand(remOp.getRhs(), rhsState, loc, builder).failed()) {
@@ -827,27 +374,13 @@ LogicalResult PtrAnalysis::visitOperandRem(arith::RemSIOp remOp,
     return failure();
   }
 
-  // When lhs already not structured, just build state from current op.
-  if (!state.isStructured()) {
-    return state.rebuildAsGatherScatter(remOp.getResult(),
-                                        state.getNonStructuredDim());
-  }
-
   // If there are multiple modulo ops on an expression (e.g.: (a % b) % c), we
   // would have already populated the modulo states after visiting the lhs.
   // Assert that all the modulo states are empty.
   if (state.hasModulo()) {
     remOp->emitRemark(
         "PtrAnalysis: do not support multiple modulo within an expression");
-    // Multiple modulo ops on an expression is not supported.
-    // But when the state has only one dimension, we can make it as
-    // gather/scatter tensor ptr.
-    if (state.getRank() == 1 && enableMakeGatherScatterTensorPtr)
-      // Build the state from the current operation as an unstructured state,
-      // but only when there is a single dimension involved.
-      return state.rebuildAsGatherScatter(remOp.getResult(), 0);
-    else
-      return failure();
+    return failure();
   }
 
   if (state.getRank() == 1) {
@@ -1008,7 +541,7 @@ LogicalResult PtrAnalysis::visitOperandSplat(triton::SplatOp splatOp,
   // If we splat a integer value, scalar should become the offset of the outer
   // most dimension
   if (state.scalar)
-    state.offsets[0] = state.scalar;
+    state.offsets[1] = state.scalar;
 
   if (state.hasModulo() && state.getRank() > 2) {
     splatOp->emitRemark("PtrAnalysis: unsupported scenario where splat result "
@@ -1028,17 +561,18 @@ LogicalResult PtrAnalysis::visitOperandAddptr(triton::AddPtrOp addptrOp,
   PtrState ptrState;
   if (visitOperand(addptrOp.getPtr(), ptrState, addptrOp.getLoc(), builder)
           .failed()) {
-    // assert(0);
-    return failure();
-  } else if (!ptrState.source) {
-    addptrOp.dump();
+    if (!allowPartiallyStructuredPtrs) {
+      return failure();
+    }
   }
 
   PtrState offsetState;
   if (visitOperand(addptrOp.getOffset(), offsetState, addptrOp.getLoc(),
                    builder)
           .failed()) {
-    return failure();
+    if (!allowPartiallyStructuredPtrs) {
+      return failure();
+    }
   }
 
   assert(ptrState.source && "ptr field should provide source / base pointer");
@@ -1046,13 +580,7 @@ LogicalResult PtrAnalysis::visitOperandAddptr(triton::AddPtrOp addptrOp,
   assert(ptrState.getRank() == offsetState.getRank() &&
          "ptr and offset field should have the same rank");
 
-  if (isAnalysisingUnstructured) {
-    assert(enableMakeGatherScatterTensorPtr &&
-           "isAnalysisingUnstructured should not be true when "
-           "enableMakeGatherScatterTensorPtr is false");
-  }
-  return state.addState(ptrState, offsetState, isAnalysisingUnstructured,
-                        addptrOp, builder);
+  return state.addState(ptrState, offsetState, addptrOp, builder);
 }
 
 LogicalResult PtrAnalysis::visitOperandConstSplat(arith::ConstantOp op,
@@ -1190,16 +718,8 @@ LogicalResult PtrAnalysis::visitOperandBitcast(triton::BitcastOp op,
 LogicalResult PtrAnalysis::visitOperand(Value operand, PtrState &state,
                                         const Location loc,
                                         OpBuilder &builder) {
-  if (isAnalysisingUnstructured) {
-    assert(enableMakeGatherScatterTensorPtr &&
-           "isAnalysisingUnstructured should not be true when "
-           "enableMakeGatherScatterTensorPtr is false");
-  }
-  // Not using knownPtrs when isAnalysisingUnstructured is true.
-  // This is because we are analyzing unstructured state, the data in knownPtrs
-  // is not valid for unstructured state.
-  if (!isAnalysisingUnstructured &&
-      knownPtrs.find(operand) != knownPtrs.end()) {
+
+  if (knownPtrs.find(operand) != knownPtrs.end()) {
     state = knownPtrs.lookup(operand);
     return success();
   }
@@ -1231,9 +751,6 @@ LogicalResult PtrAnalysis::visitOperand(Value operand, PtrState &state,
         return visitOperandIntToPtr(intToPtrOp, state, loc, builder);
       } else if (auto makeTensorOp = dyn_cast<triton::MakeTensorPtrOp>(op)) {
         llvm_unreachable("Unexpected operand defining operation tts.make_tptr");
-      } else if (auto ifOp = dyn_cast<scf::IfOp>(op)) {
-        state.source = operand;
-        return success();
       } else {
         op->emitRemark("Unexpected defining op for triton pointer operand");
         return failure();
@@ -1276,14 +793,47 @@ LogicalResult PtrAnalysis::visitOperand(Value operand, PtrState &state,
     // during rewriteForOp of the parent loop.
     state = knownPtrs[operand];
     return success();
-  } else {
+  } else if (allowPartiallyStructuredPtrs) {
+    // assert(0);
+    assert(state.isEmpty());
+    auto tensorType = dyn_cast<RankedTensorType>(operand.getType());
+    if (tensorType) {
+      // for (int i = 0; i < tensorType.getRank(); i++) {
+      //   state.offsets.push_back(Value{});
+      //   state.sizes.push_back(
+      //       builder.getIndexAttr(tensorType.getShape()[i]));
+      //   state.strides.push_back(Value{});
+      //   state.shape.push_back(builder.getIndexAttr(0));
+      // }
+
+      auto opShape = tensorType.getShape();
+
+      // Setup state for unsupported operation.
+      auto indexTy = IndexType::get(operand.getContext());
+      auto index0 = IntegerAttr::get(indexTy, APInt(64, 0));
+      auto index1 = IntegerAttr::get(indexTy, APInt(64, 1));
+      for (auto size : opShape) {
+        if (size == 1) {
+          state.offsets.push_back(index0);
+          state.strides.push_back(index0);
+        } else {
+          // assert(0);
+          state.offsets.push_back(Value{});
+          state.strides.push_back(Value{});
+        }
+        state.sizes.push_back(IntegerAttr::get(indexTy, APInt(64, size)));
+        state.shape.push_back(index0);
+      }
+      return success();
+    } else {
+      return failure();
+    }
+  }
+  else {
     llvm::dbgs() << "PtrAnalysis: encountered addptr operand produced by an "
                     "unsupported operation\n";
     operand.dump();
-
-    if (!enableMakeGatherScatterTensorPtr)
-      return failure();
-    return state.rebuildAsUnsupportedOp(operand);
+    return failure();
   }
 }
 
@@ -1298,40 +848,8 @@ LogicalResult PtrAnalysis::rewriteAddptrOp(triton::AddPtrOp op) {
   knownPtrs[op.getResult()] = state;
 
   if (isa<RankedTensorType>(op.getPtr().getType())) {
-    if (state.isStructured()) {
-      auto maketptrOp = state.createTTSMakeTensorPtrOp(builder, op.getLoc());
-      ptrMap.map(op.getResult(), maketptrOp.getResult());
-    } else if (enableMakeGatherScatterTensorPtr) {
-      PtrState unstructuredState;
-      // Switch to unstructured state analysis to create offsets and strides
-      // for the non-structured dimension.
-      // NOTE: this is the only place where we switch to unstructured state
-      // analysis.
-      isAnalysisingUnstructured = true;
-      // Visit the operand again to calculate the offsets and strides for the
-      // unstructured state.
-      LogicalResult result =
-          visitOperandAddptr(op, unstructuredState, op.getLoc(), builder);
-      // Switch back to structured state analysis.
-      isAnalysisingUnstructured = false;
-      if (result.failed()) {
-        op->emitRemark("PtrAnalysis: Failed to analyze ptr of tt.addptr for "
-                       "unstructured state");
-        return failure();
-      }
-      if (state.mergeUnstructuredState(unstructuredState, op).failed()) {
-        op->emitRemark(
-            "PtrAnalysis: Failed to merge unstructured state for tt.addptr");
-        return failure();
-      }
-      auto maketptrOp =
-          state.createTTSMakeGatherScatterTensorPtrOp(builder, op.getLoc());
-      // Update knownPtrs to merged state.
-      knownPtrs[op.getResult()] = state;
-      ptrMap.map(op.getResult(), maketptrOp.getResult());
-    } else {
-      return failure();
-    }
+    auto maketptrOp = state.createTTSMakeTensorPtrOp(builder, op.getLoc());
+    ptrMap.map(op.getResult(), maketptrOp.getResult());
   } else {
     // record the ptr as we have visited and built up the state for this scalar
     // pointer, which may be used by rewriteForOp later.
@@ -1490,11 +1008,6 @@ FailureOr<PtrState> PtrAnalysis::getLoopIterArgPtrState(scf::ForOp forOp,
     return failure();
   }
 
-  if (!state->isStructured()) {
-    // Skip if the loop init arg is not structured.
-    return failure();
-  }
-
   return reconcileLoopPtrState(
       forOp, index, state.value(),
       [](scf::ForOp op, size_t index) { return op.getRegionIterArg(index); });
@@ -1507,10 +1020,6 @@ FailureOr<PtrState> PtrAnalysis::getLoopResultPtrState(scf::ForOp forOp,
     return failure();
   }
 
-  if (!state->isStructured()) {
-    // Skip if the loop init arg is not structured.
-    return failure();
-  }
   return reconcileLoopPtrState(
       forOp, index, state.value(),
       [](scf::ForOp op, size_t index) { return op->getResult(index); });
@@ -1533,9 +1042,6 @@ LogicalResult PtrAnalysis::rewriteForOp(scf::ForOp op) {
           std::to_string(i));
       continue;
     }
-    // Skip when no structured dimension exists
-    if (state->noStructuredDimExists())
-      continue;
 
     // Save the current init arg's PtrState
     knownPtrs[arg] = state.value();
@@ -1599,12 +1105,6 @@ PtrAnalysis::rewriteGetStructuredStateOp(tts::GetStructuredStateOp op) {
   }
 
   tts::PtrState state = knownPtrs[tritonValue];
-  if (!state.isStructured()) {
-    op.emitRemark(
-        "Rewrite GetStructuredStateOp failed. PtrState is not structured.");
-    op.getResult(0).replaceAllUsesWith(tritonValue);
-    return failure();
-  }
   Value remappedValue =
       ptrMap.contains(tritonValue) ? ptrMap.lookup(tritonValue) : tritonValue;
 
@@ -1683,10 +1183,6 @@ LogicalResult PtrAnalysis::rewriteLoadOp(triton::LoadOp op,
       op->emitRemark("MaskAnalysis failed");
       return failure();
     }
-    ptr = applyUnstructuredMask(op, ptr, mstate, loc, builder);
-    if (!ptr) {
-      return failure();
-    }
     dims = mstate.dims;
   }
 
@@ -1758,23 +1254,25 @@ void PtrAnalysis::initializeMaybeStructuredArgs(Operation *op) {
       // op, its corresponding iter-arg and loop result will also be considered
       // "maybeStructured".
       if (auto forOp = dyn_cast<scf::ForOp>(user)) {
-        for (auto [argIndex, arg] :
-             llvm::zip(llvm::index_range(0, forOp.getInitArgs().size()),
-                       forOp.getInitArgs())) {
-          if (arg != v) {
-            continue;
-          }
-          auto iterArg = forOp.getRegionIterArg(argIndex);
-          auto tiedLoopRes = forOp.getTiedLoopResult(iterArg);
-          SmallVector<Value> neighbors{iterArg, tiedLoopRes};
-          for (auto neighbor : neighbors) {
-            maybeStructuredArgs.insert(neighbor);
-            if (!visited.contains(neighbor)) {
-              visited.insert(neighbor);
-              q.push(neighbor);
-            }
+        auto it = llvm::find(forOp.getInitArgs(), v);
+
+        if (it == forOp.getInitArgs().end()) {
+          continue;
+        }
+
+        auto argIndex = std::distance(forOp.getInitArgs().begin(), it);
+        auto iterArg = forOp.getRegionIterArg(argIndex);
+        auto tiedLoopRes = forOp.getTiedLoopResult(iterArg);
+
+        SmallVector<Value> neighbors{iterArg, tiedLoopRes};
+        for (auto neighbor : neighbors) {
+          maybeStructuredArgs.insert(neighbor);
+          if (!visited.contains(neighbor)) {
+            visited.insert(neighbor);
+            q.push(neighbor);
           }
         }
+
       } else {
         for (auto res : user->getResults()) {
           if (res.getType() != v.getType()) {
@@ -1820,10 +1318,6 @@ LogicalResult PtrAnalysis::rewriteStoreOp(triton::StoreOp op,
   if (mask) {
     if (mstate.parse(mask, loc, builder).failed()) {
       op->emitRemark("MaskAnalysis failed");
-      return failure();
-    }
-    ptr = applyUnstructuredMask(op, ptr, mstate, loc, builder);
-    if (!ptr) {
       return failure();
     }
     dims = mstate.dims;
@@ -1911,8 +1405,7 @@ LogicalResult PtrAnalysis::rewriteOp(Operation *rootOp, bool useUnsafeMask) {
                 PtrState state;
                 OpBuilder b(getStateOp);
                 if (succeeded(visitOperand(tritonValue, state,
-                                           getStateOp->getLoc(), b)) &&
-                    state.isStructured()) {
+                                           getStateOp->getLoc(), b))) {
                   knownPtrs[tritonValue] = state;
                 } else {
                   getStateOp->emitRemark("PtrAnalysis: Failed to populate ptr "
