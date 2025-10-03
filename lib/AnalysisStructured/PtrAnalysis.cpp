@@ -1652,6 +1652,30 @@ PtrAnalysis::rewriteGetStructuredStateOp(tts::GetStructuredStateOp op) {
   return success();
 }
 
+/*
+module {
+  tt.func public @tensor_pointer_in_conditional_kernel(%arg0: !tt.ptr<f16> {tt.divisibility = 32 : i32}, %arg1: !tt.ptr<f16> {tt.divisibility = 32 : i32}, %arg2: !tt.ptr<f16> {tt.divisibility = 32 : i32}, %arg3: i32) attributes {noinline = false} {
+    %c0_i32 = arith.constant 0 : i32
+    %0 = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32>
+    %1 = arith.cmpi ne, %arg3, %c0_i32 : i32
+    %2 = scf.if %1 -> (tensor<16x!tt.ptr<f16>>) {
+      %6 = tt.splat %arg0 : !tt.ptr<f16> -> tensor<16x!tt.ptr<f16>>
+      %7 = tt.addptr %6, %0 : tensor<16x!tt.ptr<f16>>, tensor<16xi32>
+      scf.yield %7 : tensor<16x!tt.ptr<f16>>
+    } else {
+      %6 = tt.splat %arg1 : !tt.ptr<f16> -> tensor<16x!tt.ptr<f16>>
+      %7 = tt.addptr %6, %0 : tensor<16x!tt.ptr<f16>>, tensor<16xi32>
+      scf.yield %7 : tensor<16x!tt.ptr<f16>>
+    }
+    %3 = tt.load %2 : tensor<16x!tt.ptr<f16>>
+    %4 = tt.splat %arg2 : !tt.ptr<f16> -> tensor<16x!tt.ptr<f16>>
+    %5 = tt.addptr %4, %0 : tensor<16x!tt.ptr<f16>>, tensor<16xi32>
+    tt.store %5, %3 : tensor<16x!tt.ptr<f16>>
+    tt.return
+  }
+}
+*/
+
 LogicalResult PtrAnalysis::rewriteLoadOp(triton::LoadOp op,
                                          bool useUnsafeMask) {
   auto ptr = ptrMap.lookupOrNull(op.getPtr());
@@ -1885,6 +1909,16 @@ LogicalResult PtrAnalysis::rewriteOp(Operation *rootOp, bool useUnsafeMask) {
           return WalkResult::skip();
         })
         .Case<scf::ForOp>([&](auto forOp) {
+          // `rewriteForOp` recursively visits its children, so regardless
+          // whether the rewrite succeeds or not, we need to return "skip" so
+          // that the the walk does not visit the for-op's child operations
+          // the second time.
+          if (rewriteForOp(forOp).failed()) {
+            forOp->emitRemark("PtrAnalysis: Failed to rewrite ForOp");
+          }
+          return WalkResult::skip();
+        })
+        .Case<scf::IfOp>([&](auto forOp) {
           // `rewriteForOp` recursively visits its children, so regardless
           // whether the rewrite succeeds or not, we need to return "skip" so
           // that the the walk does not visit the for-op's child operations
